@@ -1,0 +1,288 @@
+
+
+# ===== ІМПОРТ БІБЛІОТЕК =====
+import numpy as np
+import matplotlib.pyplot as plt
+import tensorflow as tf
+from tensorflow.keras import Sequential
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout
+import cv2
+
+from scipy.ndimage import rotate
+from skimage.restoration import denoise_tv_chambolle
+from google.colab import files
+
+print("TensorFlow version:", tf.__version__)
+
+# ==============================
+# 1. ЗАВАНТАЖЕННЯ MNIST
+# ==============================
+
+print("Завантаження набору даних MNIST...")
+
+(train_images, train_labels), (test_images, test_labels) = tf.keras.datasets.mnist.load_data()
+
+train_images = train_images.astype(np.float32) / 255.0
+test_images = test_images.astype(np.float32) / 255.0
+
+train_images = train_images[..., np.newaxis]
+test_images = test_images[..., np.newaxis]
+
+print("Форма train:", train_images.shape)
+print("Форма test:", test_images.shape)
+
+# ==============================
+# 2. ПОБУДОВА CNN МОДЕЛІ
+# ==============================
+
+network = Sequential([
+    Conv2D(32, (3, 3), activation='relu', input_shape=(28, 28, 1)),
+    MaxPooling2D((2, 2)),
+    Conv2D(64, (3, 3), activation='relu'),
+    MaxPooling2D((2, 2)),
+    Flatten(),
+    Dense(64, activation='relu'),
+    Dropout(0.5),
+    Dense(10, activation='softmax')
+])
+
+network.compile(
+    optimizer='adam',
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+network.summary()
+
+# ==============================
+# 3. НАВЧАННЯ
+# ==============================
+
+print("\nПочаток навчання...")
+training_process = network.fit(
+    train_images,
+    train_labels,
+    epochs=5,
+    batch_size=64,
+    validation_split=0.1
+)
+
+print("Навчання завершено.")
+
+# ==============================
+# 4. ОЦІНКА МОДЕЛІ
+# ==============================
+
+loss_value, accuracy_value = network.evaluate(test_images, test_labels, verbose=0)
+print(f"Точність на тестових даних: {accuracy_value*100:.2f}%")
+
+# ==============================
+# 5. ГРАФІКИ НАВЧАННЯ
+# ==============================
+
+plt.figure(figsize=(12, 5))
+
+plt.subplot(1, 2, 1)
+plt.plot(training_process.history['accuracy'])
+plt.plot(training_process.history['val_accuracy'])
+plt.title("Динаміка точності")
+plt.xlabel("Епоха")
+plt.ylabel("Accuracy")
+plt.legend(["Train", "Validation"])
+plt.grid(True)
+
+plt.subplot(1, 2, 2)
+plt.plot(training_process.history['loss'])
+plt.plot(training_process.history['val_loss'])
+plt.title("Динаміка функції втрат")
+plt.xlabel("Епоха")
+plt.ylabel("Loss")
+plt.legend(["Train", "Validation"])
+plt.grid(True)
+
+plt.show()
+
+# ==============================
+# 6. ДОПОМІЖНІ ФУНКЦІЇ
+# ==============================
+
+def compute_shift(image):
+    moments = cv2.moments(image)
+    if moments["m00"] == 0:
+        return 0, 0
+
+    cx = moments["m10"] / moments["m00"]
+    cy = moments["m01"] / moments["m00"]
+
+    rows, cols = image.shape
+    shift_x = int(np.round(cols/2 - cx))
+    shift_y = int(np.round(rows/2 - cy))
+
+    return shift_x, shift_y
+
+
+def apply_shift(image, sx, sy):
+    rows, cols = image.shape
+    matrix = np.float32([[1, 0, sx],
+                         [0, 1, sy]])
+    return cv2.warpAffine(image, matrix, (cols, rows))
+
+
+# ==============================
+# 7. ОСНОВНА ФУНКЦІЯ LAB 2
+# ==============================
+
+def process_image_lab2(filename):
+
+    original = cv2.imread(filename)
+    if original is None:
+        print("Помилка відкриття файлу.")
+        return
+
+    print(f"\nОбробка файлу: {filename}")
+
+    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+
+    # ROF денойзинг
+    denoised = denoise_tv_chambolle(gray, weight=0.1)
+    denoised = (denoised * 255).astype(np.uint8)
+
+    # Бінаризація
+    _, thresh = cv2.threshold(
+        denoised,
+        0,
+        255,
+        cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
+    )
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(
+        thresh.copy(),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    if not contours:
+        print("Цифри не знайдені.")
+        return
+
+    boxes = [cv2.boundingRect(c) for c in contours]
+    valid = [(c, b) for c, b in zip(contours, boxes) if b[2] >= 20 and b[3] >= 20]
+
+    if not valid:
+        print("Недостатньо валідних контурів.")
+        return
+
+    valid_contours, valid_boxes = zip(*valid)
+
+    total_width = max([x+w for x, y, w, h in valid_boxes]) - min([x for x, y, w, h in valid_boxes])
+    total_height = max([y+h for x, y, w, h in valid_boxes]) - min([y for x, y, w, h in valid_boxes])
+
+    is_vertical = total_height > 1.5 * total_width
+
+    if is_vertical:
+        valid = sorted(valid, key=lambda item: item[1][1])
+        angles_to_try = [60, 75, 90, 105, 120]
+    else:
+        valid = sorted(valid, key=lambda item: item[1][0])
+        angles_to_try = [-30, -15, 0, 15, 30]
+
+    valid_contours, valid_boxes = zip(*valid)
+
+    result_digits = []
+    result_angles = []
+
+    for contour, rect in zip(valid_contours, valid_boxes):
+
+        x, y, w, h = rect
+        roi = thresh[y:y+h, x:x+w]
+
+        scale = 20.0 / max(roi.shape)
+        resized = cv2.resize(
+            roi,
+            (int(roi.shape[1]*scale), int(roi.shape[0]*scale)),
+            interpolation=cv2.INTER_AREA
+        )
+
+        canvas = np.zeros((28, 28), dtype="float32")
+
+        x_offset = (28 - resized.shape[1]) // 2
+        y_offset = (28 - resized.shape[0]) // 2
+
+        canvas[y_offset:y_offset+resized.shape[0],
+               x_offset:x_offset+resized.shape[1]] = resized
+
+        shift_x, shift_y = compute_shift(canvas)
+        normalized_digit = apply_shift(canvas, shift_x, shift_y)
+
+        best_conf = -1
+        best_digit = -1
+        best_angle = 0
+
+        for angle in angles_to_try:
+\\
+            rotated = rotate(normalized_digit,
+                             angle,
+                             reshape=False,
+                             order=1)
+
+            model_input = rotated.reshape(1, 28, 28, 1) / 255.0
+            prediction = network.predict(model_input, verbose=0)я
+
+            confidence = np.max(prediction)
+
+            if confidence > best_conf:
+                best_conf = confidence
+                best_digit = np.argmax(prediction)
+                best_angle = angle
+
+        result_digits.append(str(best_digit))
+        result_angles.append(best_angle)
+
+    final_number = "".join(result_digits)
+    print("Результат розпізнавання:", final_number)
+
+    output = original.copy()
+
+    for i, rect in enumerate(valid_boxes):
+        x, y, w, h = rect
+        cv2.rectangle(output, (x, y), (x+w, y+h), (0, 255, 0), 2)
+        cv2.putText(output,
+                    f"{result_digits[i]} ({result_angles[i]})",
+                    (x, y-10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2)
+
+    plt.figure(figsize=(15, 5))
+
+    plt.subplot(1, 3, 1)
+    plt.title("Оригінал")
+    plt.imshow(cv2.cvtColor(original, cv2.COLOR_BGR2RGB))
+    plt.axis("off")
+
+    plt.subplot(1, 3, 2)
+    plt.title("Після ROF + морфології")
+    plt.imshow(thresh, cmap="gray")
+    plt.axis("off")
+
+    plt.subplot(1, 3, 3)
+    plt.title("Результат")
+    plt.imshow(cv2.cvtColor(output, cv2.COLOR_BGR2RGB))
+    plt.axis("off")
+
+    plt.show()
+
+
+# ==============================
+# 8. ЗАВАНТАЖЕННЯ ФОТО
+# ==============================
+
+print("\nЗавантажте фотографії:")
+uploaded_files = files.upload()
+
+for file_name in uploaded_files.keys():
+    process_image_lab2(file_name)
