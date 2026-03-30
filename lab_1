@@ -1,0 +1,241 @@
+# ===== ІМПОРТ БІБЛІОТЕК =====
+import numpy as np
+import matplotlib.pyplot as plt
+import tensorflow as tf
+from tensorflow.keras import Sequential
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout
+import cv2
+
+print("Версія TensorFlow:", tf.__version__)
+
+# ===== ЗАВАНТАЖЕННЯ ДАНИХ MNIST =====
+print("Отримання набору даних MNIST...")
+
+(train_images, train_labels), (test_images, test_labels) = tf.keras.datasets.mnist.load_data()
+
+# Нормалізація (переведення в діапазон 0–1)
+train_images = train_images.astype(np.float32) / 255.0
+test_images = test_images.astype(np.float32) / 255.0
+
+# Додавання каналу (чорно-біле зображення)
+train_images = train_images[..., np.newaxis]
+test_images = test_images[..., np.newaxis]
+
+print("Форма train:", train_images.shape)
+print("Форма test:", test_images.shape)
+print("Кількість категорій:", len(np.unique(train_labels)))
+
+# ===== ПОБУДОВА CNN-МОДЕЛІ =====
+network = Sequential()
+
+network.add(Conv2D(filters=32,
+                   kernel_size=(3, 3),
+                   activation='relu',
+                   input_shape=(28, 28, 1)))
+
+network.add(MaxPooling2D(pool_size=(2, 2)))
+
+network.add(Conv2D(filters=64,
+                   kernel_size=(3, 3),
+                   activation='relu'))
+
+network.add(MaxPooling2D(pool_size=(2, 2)))
+
+network.add(Flatten())
+network.add(Dense(64, activation='relu'))
+
+# Dropout для зменшення перенавчання
+network.add(Dropout(0.5))
+
+# Вихідний шар (10 класів)
+network.add(Dense(10, activation='softmax'))
+
+network.compile(optimizer='adam',
+                loss='sparse_categorical_crossentropy',
+                metrics=['accuracy'])
+
+network.summary()
+
+# ===== НАВЧАННЯ =====
+print("\nСтарт навчання...")
+training_process = network.fit(train_images,
+                               train_labels,
+                               epochs=1,
+                               batch_size=64,
+                               validation_split=0.1)
+print(train_images.shape)
+print("Навчання завершено.")
+
+# ===== ОЦІНКА НА ТЕСТОВИХ ДАНИХ =====
+loss_value, accuracy_value = network.evaluate(test_images,
+                                              test_labels,
+                                              verbose=0)
+
+print(f"Точність на тестовому наборі: {accuracy_value*100:.2f}%")
+
+# ===== ВІЗУАЛІЗАЦІЯ РЕЗУЛЬТАТІВ =====
+plt.figure(figsize=(12, 5))
+
+plt.subplot(1, 2, 1)
+plt.plot(training_process.history['accuracy'])
+plt.plot(training_process.history['val_accuracy'])
+plt.title("Графік точності")
+plt.xlabel("Епоха")
+plt.ylabel("Accuracy")
+plt.legend(["Train", "Validation"])
+plt.grid(True)
+
+plt.subplot(1, 2, 2)
+plt.plot(training_process.history['loss'])
+plt.plot(training_process.history['val_loss'])
+plt.title("Графік функції втрат")
+plt.xlabel("Епоха")
+plt.ylabel("Loss")
+plt.legend(["Train", "Validation"])
+plt.grid(True)
+
+plt.show()
+
+
+# ===== ЗАВАНТАЖЕННЯ ЗОБРАЖЕННЯ В COLAB =====
+from google.colab import files
+
+print("Будь ласка, оберіть зображення з цифрами:")
+uploaded_files = files.upload()
+
+
+# ===== ДОПОМІЖНІ ФУНКЦІЇ =====
+
+def compute_center_shift(image):
+    moments = cv2.moments(image)
+    if moments["m00"] == 0:
+        return 0, 0
+
+    center_x = moments["m10"] / moments["m00"]
+    center_y = moments["m01"] / moments["m00"]
+
+    rows, cols = image.shape
+    shift_x = int(np.round(cols / 2 - center_x))
+    shift_y = int(np.round(rows / 2 - center_y))
+
+    return shift_x, shift_y
+
+
+def apply_shift(image, shift_x, shift_y):
+    rows, cols = image.shape
+    transformation_matrix = np.float32([[1, 0, shift_x],
+                                        [0, 1, shift_y]])
+    return cv2.warpAffine(image, transformation_matrix, (cols, rows))
+
+
+# ===== ОСНОВНА ФУНКЦІЯ РОЗПІЗНАВАННЯ =====
+
+def recognize_digits(image_path):
+
+    original = cv2.imread(image_path)
+    if original is None:
+        print("Помилка відкриття файлу.")
+        return
+
+    # 1. Переведення в градації сірого
+    gray_image = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+
+    # 2. Згладжування шуму
+    smooth = cv2.GaussianBlur(gray_image, (3, 3), 0)
+
+    # 3. Автоматична бінаризація (Otsu)
+    _, binary = cv2.threshold(smooth,
+                              0,
+                              255,
+                              cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(binary.copy(),
+                                   cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+
+    if not contours:
+        print("Цифри не виявлено.")
+        return
+
+    boxes = [cv2.boundingRect(cnt) for cnt in contours]
+    contours, boxes = zip(*sorted(zip(contours, boxes),
+                                  key=lambda element: element[1][0]))
+
+    digits_result = []
+    debug_digits = []
+    image_with_boxes = original.copy()
+
+    for contour, box in zip(contours, boxes):
+        x, y, w, h = box
+
+        if w < 5 or h < 8:
+            continue
+
+        roi = binary[y:y+h, x:x+w]
+
+        scale_factor = 20.0 / max(roi.shape)
+        resized = cv2.resize(roi,
+                             (int(roi.shape[1]*scale_factor),
+                              int(roi.shape[0]*scale_factor)),
+                             interpolation=cv2.INTER_AREA)
+
+        canvas = np.zeros((28, 28), dtype="float32")
+
+        x_offset = (28 - resized.shape[1]) // 2
+        y_offset = (28 - resized.shape[0]) // 2
+
+        canvas[y_offset:y_offset+resized.shape[0],
+               x_offset:x_offset+resized.shape[1]] = resized
+
+        shift_x, shift_y = compute_center_shift(canvas)
+        aligned = apply_shift(canvas, shift_x, shift_y)
+
+        debug_digits.append(aligned)
+
+        model_input = aligned.reshape(1, 28, 28, 1) / 255.0
+        prediction = network.predict(model_input, verbose=0)
+
+        predicted_class = np.argmax(prediction)
+        digits_result.append(str(predicted_class))
+
+        cv2.rectangle(image_with_boxes,
+                      (x, y),
+                      (x+w, y+h),
+                      (0, 255, 0),
+                      2)
+
+        cv2.putText(image_with_boxes,
+                    str(predicted_class),
+                    (x, y-5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,
+                    (0, 0, 255),
+                    2)
+
+    final_number = "".join(digits_result)
+    print("\nРозпізнане число:", final_number)
+
+    plt.figure(figsize=(12, 4))
+    plt.subplot(1, len(debug_digits)+1, 1)
+    plt.imshow(cv2.cvtColor(image_with_boxes, cv2.COLOR_BGR2RGB))
+    plt.title("Фінальний результат")
+    plt.axis("off")
+
+    for idx, digit_img in enumerate(debug_digits):
+        plt.subplot(1, len(debug_digits)+1, idx+2)
+        plt.imshow(digit_img, cmap="gray")
+        plt.title(f"Цифра {idx+1}")
+        plt.axis("off")
+
+    plt.show()
+
+
+# ===== ЗАПУСК ДЛЯ ЗАВАНТАЖЕНИХ ФАЙЛІВ =====
+for file_name in uploaded_files.keys():
+    recognize_digits(file_name)
+
+
+
